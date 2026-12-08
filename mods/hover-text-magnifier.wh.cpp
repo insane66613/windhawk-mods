@@ -741,7 +741,8 @@ static UINT KeyNameToVk(const std::wstring& name) {
         SHORT scan = VkKeyScanW(k[0]);
         return scan == -1 ? 0 : (scan & 0xFF);
     }
-    if (k[0] == L'f' && k.size() <= 3) {
+    if (k[0] == L'f' && (k.size() == 2 || k.size() == 3) &&
+        std::all_of(k.begin() + 1, k.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
         int n = _wtoi(k.c_str() + 1);
         if (n >= 1 && n <= 24) return VK_F1 + n - 1;
     }
@@ -772,11 +773,16 @@ static bool ParseHotkey(const std::wstring& text, UINT* mods, UINT* vk) {
         size_t plus = text.find(L'+', start);
         std::wstring part = text.substr(start, plus == std::wstring::npos ? std::wstring::npos : plus - start);
         std::wstring k = LowerTrim(part);
-        if (k == L"ctrl" || k == L"control") *mods |= MOD_CONTROL;
-        else if (k == L"alt") *mods |= MOD_ALT;
-        else if (k == L"shift") *mods |= MOD_SHIFT;
-        else if (k == L"win" || k == L"windows") *mods |= MOD_WIN;
-        else if (!k.empty()) {
+        if (k.empty()) return false;  // Reject missing keys, including leading/trailing '+' separators.
+        UINT modifier = 0;
+        if (k == L"ctrl" || k == L"control") modifier = MOD_CONTROL;
+        else if (k == L"alt") modifier = MOD_ALT;
+        else if (k == L"shift") modifier = MOD_SHIFT;
+        else if (k == L"win" || k == L"windows") modifier = MOD_WIN;
+        if (modifier) {
+            if (*mods & modifier) return false;  // Duplicate modifiers are ambiguous.
+            *mods |= modifier;
+        } else {
             if (*vk) return false;  // Two plain keys.
             *vk = KeyNameToVk(k);
             if (!*vk) return false;
