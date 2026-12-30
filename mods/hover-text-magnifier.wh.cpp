@@ -232,7 +232,6 @@ can inspect the secure UAC desktop.
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
-#include <vector>
 
 
 static constexpr wchar_t kHostClassName[] = L"WH_HoverTextMagnifierHost";
@@ -1167,12 +1166,12 @@ static void LoadSettings() {
     g.cfg.offsetX = 24; g.cfg.offsetY = 24;
 
     {
-        StringSetting hotkey(L"toggleHotkey");
-        g.cfg.toggleHotkey = hotkey ? LowerTrim(hotkey.value) : L"";
+        auto hotkey = WindhawkUtils::StringSetting::make(L"toggleHotkey");
+        g.cfg.toggleHotkey = hotkey ? LowerTrim(hotkey.get()) : L"";
         g.cfg.pauseFullscreen = Wh_GetIntSetting(L"pauseFullscreen") != 0;
         g.cfg.excludedApps.clear();
-        StringSetting apps(L"excludedApps");
-        std::wstring list = apps ? apps.value : L"";
+        auto apps = WindhawkUtils::StringSetting::make(L"excludedApps");
+        std::wstring list = apps ? apps.get() : L"";
         size_t start = 0;
         while (start <= list.size()) {
             size_t end = list.find_first_of(L",;", start);
