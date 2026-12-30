@@ -395,12 +395,14 @@ struct RuntimeState {
     UINT registeredHotkeyMods = 0;
     UINT registeredHotkeyVk = 0;
     TriggerKey lastHotkeyTriggerMode = TriggerKey::Ctrl;
+    bool hotkeyDisabled = false;
     bool hotkeyToggled = false;
     bool paused = false;
     ULONGLONG lastPauseCheckTick = 0;
     HWND lastCheckedHoverWnd = nullptr;
     HWND lastCheckedRootWnd = nullptr;
     HWND lastCheckedFgWnd = nullptr;
+    HMONITOR lastCheckedCursorMon = nullptr;
 
     HWND hwndHost = nullptr;
     HWND hwndMag = nullptr;
@@ -704,7 +706,9 @@ static void EnsureCapsLockOff() {
 }
 
 static std::wstring TrimAndLower(const std::wstring& in) {
-    const auto nonSpace = [](wchar_t c) { return !iswspace(c); };
+    const auto nonSpace = [](wchar_t c) {
+        return !(c == L'\r' || c == L'\n' || iswspace(c));
+    };
     auto start = std::find_if(in.begin(), in.end(), nonSpace);
     auto end = std::find_if(in.rbegin(), in.rend(), nonSpace).base();
     if (start >= end) return L"";
@@ -874,11 +878,11 @@ static bool IsEffectiveTriggerActive() {
     return IsAnyTriggerDown();
 }
 
-// "Code.exe " -> "code", rejecting paths (basename-only input).
+// "Code.exe " -> "code", rejecting paths and drive-relative names (basename-only input).
 static std::wstring ExeKey(const std::wstring& name, bool validateBasename = false) {
     std::wstring k = TrimAndLower(name);
-    if (validateBasename && k.find_first_of(L"\\/") != std::wstring::npos) {
-        Wh_Log(L"Ignoring excludedApps entry with path separator (basename only): %s", name.c_str());
+    if (validateBasename && k.find_first_of(L"\\/:") != std::wstring::npos) {
+        Wh_Log(L"Ignoring excludedApps entry with path separator or drive specifier (basename only): %s", name.c_str());
         return L"";
     }
     if (k.size() > 4 && k.compare(k.size() - 4, 4, L".exe") == 0) k.resize(k.size() - 4);
@@ -974,32 +978,40 @@ static bool HotkeyOverlapsCustomShortcut(UINT mods, UINT vk) {
     return false;
 }
 
-static void UnregisterToggleHotkey() {
-    if (!g.hotkeyRegistered) return;
+static bool UnregisterToggleHotkey() {
+    if (!g.hotkeyRegistered) return true;
     if (UnregisterHotKey(nullptr, kToggleHotkeyId)) {
         g.hotkeyRegistered = false;
         g.registeredHotkeyMods = 0;
         g.registeredHotkeyVk = 0;
-    } else {
-        Wh_Log(L"UnregisterHotKey failed: %u", GetLastError());
+        g.hotkeyDisabled = false;
+        return true;
     }
+    Wh_Log(L"UnregisterHotKey failed: %u", GetLastError());
+    return false;
 }
 
 // Runs on the worker thread: WM_HOTKEY lands in its message queue.
 static void UpdateToggleHotkey() {
     if (g.cfg.toggleHotkey.empty()) {
-        UnregisterToggleHotkey();
         g.hotkeyToggled = false;
         g.lastHotkeyTriggerMode = g.cfg.triggerKey;
+        if (!UnregisterToggleHotkey()) {
+            g.hotkeyDisabled = true;
+            Wh_Log(L"Toggle hotkey cleared but UnregisterHotKey failed; disabling stale binding");
+        }
         return;
     }
     UINT mods = 0, vk = 0;
     if (!ParseHotkey(g.cfg.toggleHotkey, &mods, &vk)) {
         Wh_Log(L"Can't read toggle hotkey \"%s\" (requires valid combo; typing keys need a modifier, no F12/mouse/LCtrl)",
                g.cfg.toggleHotkey.c_str());
-        UnregisterToggleHotkey();
         g.hotkeyToggled = false;
         g.lastHotkeyTriggerMode = g.cfg.triggerKey;
+        if (!UnregisterToggleHotkey()) {
+            g.hotkeyDisabled = true;
+            Wh_Log(L"Toggle hotkey invalid and UnregisterHotKey failed; disabling stale binding");
+        }
         return;
     }
     if (HotkeyOverlapsCustomShortcut(mods, vk)) {
@@ -1009,6 +1021,7 @@ static void UpdateToggleHotkey() {
     if (g.hotkeyRegistered &&
         g.registeredHotkeyMods == mods &&
         g.registeredHotkeyVk == vk) {
+        g.hotkeyDisabled = false;
         // Preserve hotkeyToggled when the binding and trigger mode are unchanged.
         if (g.lastHotkeyTriggerMode != g.cfg.triggerKey) {
             g.hotkeyToggled = false;
@@ -1016,13 +1029,19 @@ static void UpdateToggleHotkey() {
         }
         return;
     }
-    UnregisterToggleHotkey();
     g.hotkeyToggled = false;
     g.lastHotkeyTriggerMode = g.cfg.triggerKey;
+    if (!UnregisterToggleHotkey()) {
+        g.hotkeyDisabled = true;
+        Wh_Log(L"Skipping RegisterHotKey for \"%s\" because previous UnregisterHotKey failed",
+               g.cfg.toggleHotkey.c_str());
+        return;
+    }
     if (RegisterHotKey(nullptr, kToggleHotkeyId, mods | MOD_NOREPEAT, vk)) {
         g.hotkeyRegistered = true;
         g.registeredHotkeyMods = mods;
         g.registeredHotkeyVk = vk;
+        g.hotkeyDisabled = false;
     } else {
         Wh_Log(L"RegisterHotKey failed for \"%s\" (error %u)",
                g.cfg.toggleHotkey.c_str(), GetLastError());
@@ -1030,6 +1049,7 @@ static void UpdateToggleHotkey() {
 }
 
 static void OnToggleHotkey() {
+    if (g.hotkeyDisabled) return;
     if (g.cfg.triggerKey == TriggerKey::CapsLock) {
         g.capsLockToggleState = !g.capsLockToggleState;
     } else {
@@ -1054,25 +1074,25 @@ static bool GetVisibleWindowRect(HWND wnd, RECT* outRect) {
 }
 
 static bool ForegroundIsFullscreen(HWND fg, POINT cursorPt) {
-    // Exclude desktop/taskbar shell windows before any notification-state or geometry checks.
+    // Session-wide OS presentation mode applies even if the foreground window is null or shell.
+    QUERY_USER_NOTIFICATION_STATE state{};
+    const bool haveNotifyState = SUCCEEDED(SHQueryUserNotificationState(&state));
+    if (haveNotifyState && state == QUNS_PRESENTATION_MODE) {
+        return true;
+    }
+
+    // Exclude desktop/taskbar shell windows before per-monitor notification-state or geometry checks.
     if (IsShellOrDesktopWindow(fg)) return false;
 
     const HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     const HMONITOR cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
     const bool sameMonitor = (fgMon && cursorMon && fgMon == cursorMon);
-
-    QUERY_USER_NOTIFICATION_STATE state{};
-    if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_PRESENTATION_MODE) {
-            return true; // Session-wide OS presentation mode.
-        }
-        if (sameMonitor &&
-            (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)) {
-            return true;
-        }
-    }
-
     if (!sameMonitor) return false;
+
+    if (haveNotifyState &&
+        (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)) {
+        return true;
+    }
 
     const LONG style = GetWindowLongW(fg, GWL_STYLE);
     if ((style & WS_CAPTION) == WS_CAPTION && (style & WS_POPUP) == 0) {
@@ -1081,7 +1101,7 @@ static bool ForegroundIsFullscreen(HWND fg, POINT cursorPt) {
     RECT r{};
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetVisibleWindowRect(fg, &r) || !GetMonitorInfoW(fgMon, &mi)) {
+    if (!fgMon || !GetVisibleWindowRect(fg, &r) || !GetMonitorInfoW(fgMon, &mi)) {
         return false;
     }
     return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top &&
@@ -1104,8 +1124,16 @@ static std::wstring ExeKeyOfWindow(HWND wnd, ULONGLONG nowTick) {
 
     static constexpr size_t kCacheSize = 16;
     static constexpr ULONGLONG kFailRetryMs = 1000;
+    static constexpr size_t kMaxPathBuf = 32768;
     static ProcNameCacheEntry cache[kCacheSize]{};
     static size_t nextSlot = 0;
+
+    // Check negative cache before calling OpenProcess to avoid hammering failing PIDs.
+    for (const auto& e : cache) {
+        if (!e.valid && e.pid == pid && nowTick - e.lastAttemptTick < kFailRetryMs) {
+            return L"";
+        }
+    }
 
     FILETIME creationTime{}, exitTime{}, kernelTime{}, userTime{};
     bool haveTimes = false;
@@ -1128,14 +1156,18 @@ static std::wstring ExeKeyOfWindow(HWND wnd, ULONGLONG nowTick) {
         std::vector<wchar_t> buf(MAX_PATH);
         DWORD size = static_cast<DWORD>(buf.size());
         bool ok = false;
-        while (buf.size() <= 32768) {
+        for (;;) {
             size = static_cast<DWORD>(buf.size());
             if (QueryFullProcessImageNameW(process, 0, buf.data(), &size)) {
                 ok = true;
                 break;
             }
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) break;
-            buf.resize(buf.size() * 2);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= kMaxPathBuf) {
+                break;
+            }
+            size_t nextSize = buf.size() * 2;
+            if (nextSize > kMaxPathBuf) nextSize = kMaxPathBuf;
+            buf.resize(nextSize);
         }
         CloseHandle(process);
 
@@ -1143,12 +1175,6 @@ static std::wstring ExeKeyOfWindow(HWND wnd, ULONGLONG nowTick) {
             std::wstring full(buf.data(), size);
             size_t slash = full.find_last_of(L"\\/");
             name = ExeKey(slash == std::wstring::npos ? full : full.substr(slash + 1), false);
-        }
-    } else {
-        for (const auto& e : cache) {
-            if (!e.valid && e.pid == pid && nowTick - e.lastAttemptTick < kFailRetryMs) {
-                return L"";
-            }
         }
     }
 
@@ -1187,6 +1213,18 @@ static bool ShouldPause(HWND hoverWnd, HWND rootWnd, HWND fgWnd, POINT pt, ULONG
     if (g.cfg.excludedApps.empty()) return false;
 
     if (IsWindowExcluded(fgWnd, nowTick)) return true;
+    if (fgWnd) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fgWnd, &fgPid);
+        HWND hostedFg = FindWindowExW(fgWnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+        if (hostedFg) {
+            DWORD hostedPid = 0;
+            GetWindowThreadProcessId(hostedFg, &hostedPid);
+            if (hostedPid && hostedPid != fgPid && IsWindowExcluded(hostedFg, nowTick)) {
+                return true;
+            }
+        }
+    }
     if (IsWindowExcluded(rootWnd, nowTick)) return true;
 
     // Also inspect child window process when different from root (e.g., hosted UWP surfaces).
@@ -1369,6 +1407,7 @@ static void LoadSettings() {
         g.lastCheckedHoverWnd = nullptr;
         g.lastCheckedRootWnd = nullptr;
         g.lastCheckedFgWnd = nullptr;
+        g.lastCheckedCursorMon = nullptr;
     }
 
     g.cfg.updateIntervalMs      = 16; // Fixed 60fps
@@ -2128,15 +2167,18 @@ static void TickUpdate() {
     const HWND fgWnd = GetForegroundWindow();
 
     if (g.cfg.pauseFullscreen || !g.cfg.excludedApps.empty()) {
+        const HMONITOR cursorMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         const bool windowsChanged =
             hoverWnd != g.lastCheckedHoverWnd ||
             targetWindow != g.lastCheckedRootWnd ||
-            fgWnd != g.lastCheckedFgWnd;
+            fgWnd != g.lastCheckedFgWnd ||
+            cursorMon != g.lastCheckedCursorMon;
         if (windowsChanged || nowTick - g.lastPauseCheckTick >= 250) {
             g.lastPauseCheckTick = nowTick;
             g.lastCheckedHoverWnd = hoverWnd;
             g.lastCheckedRootWnd = targetWindow;
             g.lastCheckedFgWnd = fgWnd;
+            g.lastCheckedCursorMon = cursorMon;
             g.paused = ShouldPause(hoverWnd, targetWindow, fgWnd, pt, nowTick);
         }
         if (g.paused) {
@@ -2414,6 +2456,7 @@ static void WorkerThread() {
                 msg.hwnd == nullptr &&
                 msg.wParam == kToggleHotkeyId &&
                 g.hotkeyRegistered &&
+                !g.hotkeyDisabled &&
                 LOWORD(msg.lParam) == g.registeredHotkeyMods &&
                 HIWORD(msg.lParam) == g.registeredHotkeyVk) {
                 OnToggleHotkey();
