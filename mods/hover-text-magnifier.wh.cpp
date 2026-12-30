@@ -987,7 +987,15 @@ static bool UnregisterToggleHotkey() {
         g.hotkeyDisabled = false;
         return true;
     }
-    Wh_Log(L"UnregisterHotKey failed: %u", GetLastError());
+    const DWORD err = GetLastError();
+    if (err == ERROR_HOTKEY_NOT_REGISTERED) {
+        g.hotkeyRegistered = false;
+        g.registeredHotkeyMods = 0;
+        g.registeredHotkeyVk = 0;
+        g.hotkeyDisabled = false;
+        return true;
+    }
+    Wh_Log(L"UnregisterHotKey failed: %u", err);
     return false;
 }
 
